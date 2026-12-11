@@ -6,7 +6,7 @@ import path from 'node:path';
 import {
   loadPrivateKey, deriveContentKey, signChallenge, encrypt, decrypt,
   encryptBytes, decryptBytes, decryptResponseMessages, privateKeyPath,
-  findRoomKey, roomKeyPath, publicKeyMatches,
+  findRoomKey, roomKeyPath, publicKeyMatches, checkE2eeDowngrade,
 } from '../src/crypto.js';
 
 let tmpDir: string;
@@ -120,5 +120,35 @@ describe('plugin crypto', () => {
     expect(res.messages[0].enc).toBe(false);
     expect(res.messages[1].content).toBe('plaintext chime-in');
     expect(res.messages[2].content).toContain('could not decrypt');
+  });
+
+  it('checkE2eeDowngrade refuses downgrade when stored identity for the room has e2ee=true', () => {
+    const roomId = '11111111-1111-1111-1111-111111111111';
+    expect(checkE2eeDowngrade(roomId, false, { roomId, e2ee: true })).toEqual({
+      downgraded: true,
+      reason: 'stored_identity',
+    });
+    // Honest server (e2ee=true) is allowed
+    expect(checkE2eeDowngrade(roomId, true, { roomId, e2ee: true })).toEqual({ downgraded: false });
+    // Different room is not treated as a downgrade of the new room
+    expect(checkE2eeDowngrade('22222222-2222-2222-2222-222222222222', false, { roomId, e2ee: true })).toEqual({
+      downgraded: false,
+    });
+  });
+
+  it('checkE2eeDowngrade refuses downgrade when a per-room key exists on disk', () => {
+    const roomId = '33333333-3333-3333-3333-333333333333';
+    const p = roomKeyPath(roomId);
+    fs.writeFileSync(p, 'dummy-key', 'utf8');
+    try {
+      expect(checkE2eeDowngrade(roomId, false, null)).toEqual({
+        downgraded: true,
+        reason: 'room_key_present',
+        keyPath: p,
+      });
+      expect(checkE2eeDowngrade(roomId, true, null)).toEqual({ downgraded: false });
+    } finally {
+      fs.unlinkSync(p);
+    }
   });
 });

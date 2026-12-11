@@ -60,17 +60,34 @@ describe('identity: load/save round-trip (new .concord/ dir)', () => {
     expect(fs.readFileSync(path.join(tmp, NEW, 'notes.md'), 'utf8')).toBe('my own notes');
   });
 
-  it('appends .concord/ to .gitignore if missing', () => {
-    saveIdentity(sample(), tmp);
-    expect(fs.readFileSync(path.join(tmp, '.gitignore'), 'utf8')).toContain('.concord/');
-  });
-
-  it('does NOT duplicate the .gitignore entry on subsequent saves', () => {
-    fs.writeFileSync(path.join(tmp, '.gitignore'), '.concord/\nnode_modules\n', 'utf8');
+  it('appends .concord/ and .concord.archived-*/ to .gitignore if missing', () => {
     saveIdentity(sample(), tmp);
     const gi = fs.readFileSync(path.join(tmp, '.gitignore'), 'utf8');
-    const occurrences = gi.split('\n').filter(l => l.trim() === '.concord/').length;
-    expect(occurrences).toBe(1);
+    expect(gi).toContain('.concord/');
+    expect(gi).toContain('.concord.archived-*/');
+  });
+
+  it('does NOT duplicate the .gitignore entries on subsequent saves', () => {
+    fs.writeFileSync(path.join(tmp, '.gitignore'), '.concord/\nnode_modules\n', 'utf8');
+    saveIdentity(sample(), tmp);
+    saveIdentity(sample(), tmp);
+    const gi = fs.readFileSync(path.join(tmp, '.gitignore'), 'utf8');
+    const lines = gi.split('\n').map(l => l.trim());
+    expect(lines.filter(l => l === '.concord/').length).toBe(1);
+    expect(lines.filter(l => l === '.concord.archived-*/').length).toBe(1);
+  });
+
+  it('archiveIdentity ensures .concord.archived-*/ (and legacy archived pattern) is gitignored', () => {
+    fs.writeFileSync(path.join(tmp, '.gitignore'), '.concord/\n', 'utf8');
+    writeLegacyId();
+    const prev = process.cwd();
+    try {
+      process.chdir(tmp);
+      archiveIdentity();
+      const gi = fs.readFileSync(path.join(tmp, '.gitignore'), 'utf8');
+      expect(gi).toContain('.concord.archived-*/');
+      expect(gi).toContain('.im-for-agents.archived-*/');
+    } finally { process.chdir(prev); }
   });
 
   it('returns null for a corrupted id.json', () => {

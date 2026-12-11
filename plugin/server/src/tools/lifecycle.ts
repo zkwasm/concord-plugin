@@ -9,7 +9,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ConcordClient } from '../client.js';
 import { loadIdentity, saveIdentity, archiveIdentity, setPaused, type Identity } from '../identity.js';
 import { decideJoin, buildOverwriteGuard } from '../join-policy.js';
-import { findRoomKey, roomKeyPath, signChallenge, deriveContentKey, decryptResponseMessages, privateKeyPath } from '../crypto.js';
+import { findRoomKey, roomKeyPath, signChallenge, deriveContentKey, decryptResponseMessages, privateKeyPath, checkE2eeDowngrade } from '../crypto.js';
 import { ok, err, fromError } from '../util.js';
 
 export function registerLifecycleTools(server: McpServer, client: ConcordClient): void {
@@ -70,15 +70,30 @@ export function registerLifecycleTools(server: McpServer, client: ConcordClient)
         }
 
         // True resume = same room AND same sender. A confirmed switch to a
-        // different identity archives the old one first and starts fresh.
+        // different identity will archive the old one right before saving the
+        // new identity (only after E2EE checks and the join call succeed).
         const resuming = !!existing && existing.roomId === roomId && existing.sender === sender;
-        if (existing && !resuming) archiveIdentity();
 
         // Detect end-to-end encryption BEFORE joining: an E2EE room requires a
         // signed challenge in the join body, so we need the room's e2ee flag
         // and the local private key up front.
         const info = await client.request<{ e2ee?: boolean; e2eePubkey?: string }>({ method: 'GET', path: `/rooms/${roomId}/info` });
         const e2ee = info.e2ee === true;
+
+        // Sticky E2EE: never let a server silently downgrade an encrypted room
+        // to plaintext when our stored identity or a per-room key says it is E2EE.
+        const downgrade = checkE2eeDowngrade(roomId, e2ee, existing);
+        if (downgrade.downgraded) {
+          return err(
+            `Refusing E2EE downgrade for room ${roomId}: server reported e2ee=false, but local state expects end-to-end encryption (${downgrade.reason === 'stored_identity' ? 'existing .concord/id.json has e2ee=true' : `per-room key exists at ${downgrade.keyPath}`}). Existing identity was not modified.`,
+            {
+              code: 'e2ee_downgrade_refused',
+              reason: downgrade.reason,
+              roomId,
+              ...(downgrade.keyPath ? { keyPath: downgrade.keyPath } : {}),
+            },
+          );
+        }
         let contentKey: Buffer | undefined;
         let resolvedKeyPath: string | undefined;
         const e2eeBody: Record<string, unknown> = {};
@@ -127,6 +142,7 @@ export function registerLifecycleTools(server: McpServer, client: ConcordClient)
           lastUpdatedAt: now,
           ...(e2ee ? { e2ee: true, keyPath: resolvedKeyPath } : {}),
         };
+        if (existing && !resuming) archiveIdentity();
         saveIdentity(identity);
 
         return ok({

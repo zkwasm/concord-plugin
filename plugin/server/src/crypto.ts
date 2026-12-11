@@ -37,6 +37,34 @@ export function roomKeyPath(roomId: string): string {
   return path.join(keyDir(), roomId);
 }
 
+export interface E2eeDowngradeCheck {
+  downgraded: boolean;
+  reason?: 'stored_identity' | 'room_key_present';
+  keyPath?: string;
+}
+
+/**
+ * Make E2EE sticky: refuse a server-claimed non-E2EE join when local state
+ * already expects this room to be end-to-end encrypted — either because the
+ * saved identity for this room has `e2ee: true`, or because a per-room key
+ * file exists at `~/.concord/keys/<roomId>`.
+ */
+export function checkE2eeDowngrade(
+  roomId: string,
+  serverE2ee: boolean,
+  existingIdentity: { roomId?: string; e2ee?: boolean } | null,
+): E2eeDowngradeCheck {
+  if (serverE2ee) return { downgraded: false };
+  if (existingIdentity && existingIdentity.roomId === roomId && existingIdentity.e2ee === true) {
+    return { downgraded: true, reason: 'stored_identity' };
+  }
+  const perRoomKey = roomKeyPath(roomId);
+  if (fs.existsSync(perRoomKey)) {
+    return { downgraded: true, reason: 'room_key_present', keyPath: perRoomKey };
+  }
+  return { downgraded: false };
+}
+
 /** Load an Ed25519 private key from a specific path, or null. */
 export function loadPrivateKeyAt(p: string): crypto.KeyObject | null {
   try {

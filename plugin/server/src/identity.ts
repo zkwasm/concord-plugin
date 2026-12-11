@@ -217,6 +217,7 @@ export function archiveIdentity(cwd: string = process.cwd()): string | null {
     n++;
   }
   fs.renameSync(src, dst);
+  ensureGitignored(cwd, base === LEGACY_DIR ? [`${LEGACY_DIR}.archived-*/`] : []);
   return dst;
 }
 
@@ -231,14 +232,20 @@ export function clearIdentity(cwd: string = process.cwd()): void {
   if (fs.existsSync(p)) fs.unlinkSync(p);
 }
 
-function ensureGitignored(cwd: string): void {
+function ensureGitignored(cwd: string, extraPatterns: string[] = []): void {
   const giPath = path.join(cwd, '.gitignore');
-  const line = `${DIR}/`;
+  const required = [`${DIR}/`, `${DIR}.archived-*/`, ...extraPatterns];
   let content = '';
+  let existingLines: string[] = [];
   if (fs.existsSync(giPath)) {
     content = fs.readFileSync(giPath, 'utf8');
-    if (content.split(/\r?\n/).some(l => l.trim() === line || l.trim() === DIR)) return;
-    if (!content.endsWith('\n')) content += '\n';
+    existingLines = content.split(/\r?\n/).map(l => l.trim());
   }
-  fs.writeFileSync(giPath, content + line + '\n', 'utf8');
+  const missing = required.filter(pattern => {
+    const bare = pattern.replace(/\/$/, '');
+    return !existingLines.some(l => l === pattern || l === bare);
+  });
+  if (missing.length === 0) return;
+  if (content.length > 0 && !content.endsWith('\n')) content += '\n';
+  fs.writeFileSync(giPath, content + missing.join('\n') + '\n', 'utf8');
 }

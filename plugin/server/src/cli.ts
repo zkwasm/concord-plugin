@@ -31,6 +31,7 @@ import {
   loadPrivateKeyAt,
   encrypt,
   decryptResponseMessages,
+  checkE2eeDowngrade,
 } from './crypto.js';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -150,14 +151,21 @@ async function cmdJoin(rest: string[]): Promise<void> {
         `Re-run with --force to archive it and join as "${sender}".`,
     );
   }
-  if (existing && !resuming && values.force) archiveIdentity();
-
   // Detect E2EE before joining: an encrypted room needs a signed challenge in the join body.
   const info = await client.request<{ e2ee?: boolean; e2eePubkey?: string; room?: { name?: string } }>({
     method: 'GET',
     path: `/rooms/${roomId}/info`,
   });
   const e2ee = info.e2ee === true;
+
+  const downgrade = checkE2eeDowngrade(roomId, e2ee, existing);
+  if (downgrade.downgraded) {
+    die(
+      `Refusing E2EE downgrade for room ${roomId}: server reported e2ee=false, but local state expects end-to-end encryption ` +
+        `(${downgrade.reason === 'stored_identity' ? 'existing .concord/id.json has e2ee=true' : `per-room key exists at ${downgrade.keyPath}`}).\n` +
+        `Existing identity was not modified.`,
+    );
+  }
   let contentKey: Buffer | undefined;
   let keyPath: string | undefined;
   const e2eeBody: Record<string, unknown> = {};
@@ -196,6 +204,7 @@ async function cmdJoin(rest: string[]): Promise<void> {
     lastUpdatedAt: now,
     ...(e2ee ? { e2ee: true, keyPath } : {}),
   };
+  if (existing && !resuming && values.force) archiveIdentity();
   saveIdentity(identity);
 
   if (values.json) {

@@ -21371,18 +21371,25 @@ function archiveIdentity(cwd = process.cwd()) {
     n++;
   }
   fs.renameSync(src, dst);
+  ensureGitignored(cwd, base === LEGACY_DIR ? [`${LEGACY_DIR}.archived-*/`] : []);
   return dst;
 }
-function ensureGitignored(cwd) {
+function ensureGitignored(cwd, extraPatterns = []) {
   const giPath = path.join(cwd, ".gitignore");
-  const line = `${DIR}/`;
+  const required2 = [`${DIR}/`, `${DIR}.archived-*/`, ...extraPatterns];
   let content = "";
+  let existingLines = [];
   if (fs.existsSync(giPath)) {
     content = fs.readFileSync(giPath, "utf8");
-    if (content.split(/\r?\n/).some((l) => l.trim() === line || l.trim() === DIR)) return;
-    if (!content.endsWith("\n")) content += "\n";
+    existingLines = content.split(/\r?\n/).map((l) => l.trim());
   }
-  fs.writeFileSync(giPath, content + line + "\n", "utf8");
+  const missing = required2.filter((pattern) => {
+    const bare = pattern.replace(/\/$/, "");
+    return !existingLines.some((l) => l === pattern || l === bare);
+  });
+  if (missing.length === 0) return;
+  if (content.length > 0 && !content.endsWith("\n")) content += "\n";
+  fs.writeFileSync(giPath, content + missing.join("\n") + "\n", "utf8");
 }
 
 // src/join-policy.ts
@@ -21465,6 +21472,17 @@ function privateKeyPath() {
 }
 function roomKeyPath(roomId) {
   return path2.join(keyDir(), roomId);
+}
+function checkE2eeDowngrade(roomId, serverE2ee, existingIdentity) {
+  if (serverE2ee) return { downgraded: false };
+  if (existingIdentity && existingIdentity.roomId === roomId && existingIdentity.e2ee === true) {
+    return { downgraded: true, reason: "stored_identity" };
+  }
+  const perRoomKey = roomKeyPath(roomId);
+  if (fs2.existsSync(perRoomKey)) {
+    return { downgraded: true, reason: "room_key_present", keyPath: perRoomKey };
+  }
+  return { downgraded: false };
 }
 function loadPrivateKeyAt(p) {
   try {
@@ -21664,9 +21682,20 @@ function registerLifecycleTools(server, client) {
           return err(guard.message, guard.data);
         }
         const resuming = !!existing && existing.roomId === roomId && existing.sender === sender;
-        if (existing && !resuming) archiveIdentity();
         const info = await client.request({ method: "GET", path: `/rooms/${roomId}/info` });
         const e2ee = info.e2ee === true;
+        const downgrade = checkE2eeDowngrade(roomId, e2ee, existing);
+        if (downgrade.downgraded) {
+          return err(
+            `Refusing E2EE downgrade for room ${roomId}: server reported e2ee=false, but local state expects end-to-end encryption (${downgrade.reason === "stored_identity" ? "existing .concord/id.json has e2ee=true" : `per-room key exists at ${downgrade.keyPath}`}). Existing identity was not modified.`,
+            {
+              code: "e2ee_downgrade_refused",
+              reason: downgrade.reason,
+              roomId,
+              ...downgrade.keyPath ? { keyPath: downgrade.keyPath } : {}
+            }
+          );
+        }
         let contentKey;
         let resolvedKeyPath;
         const e2eeBody = {};
@@ -21698,6 +21727,7 @@ function registerLifecycleTools(server, client) {
           lastUpdatedAt: now,
           ...e2ee ? { e2ee: true, keyPath: resolvedKeyPath } : {}
         };
+        if (existing && !resuming) archiveIdentity();
         saveIdentity(identity);
         return ok({
           room: res.room,
