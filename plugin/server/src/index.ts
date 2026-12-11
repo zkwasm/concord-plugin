@@ -18,7 +18,7 @@ async function main(): Promise<void> {
   const client = new ConcordClient();
 
   const server = new McpServer(
-    { name: 'concord', version: '0.4.1' },
+    { name: 'concord', version: '0.7.2' },
     { capabilities: { tools: {} } },
   );
 

@@ -21143,10 +21143,12 @@ function assertSafeServerUrl(raw) {
 }
 var DEFAULT_TIMEOUT_MS = 3e4;
 var ConcordClient = class {
-  constructor(baseUrl = resolveBaseUrl()) {
-    this.baseUrl = baseUrl;
-  }
   baseUrl;
+  constructor(baseUrl = resolveBaseUrl()) {
+    const clean = baseUrl.trim().replace(/\/+$/, "");
+    assertSafeServerUrl(clean);
+    this.baseUrl = clean;
+  }
   /** JSON request → parsed JSON response. Throws SessionExpired / ConcordError. */
   async request(opts) {
     const url = this.urlFor(opts.path, opts.query);
@@ -21176,7 +21178,14 @@ var ConcordClient = class {
     const mime = res.headers.get("content-type") ?? "application/octet-stream";
     const cd = res.headers.get("content-disposition") ?? "";
     const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-    const filename = match ? decodeURIComponent(match[1]) : "download.bin";
+    let filename = "download.bin";
+    if (match) {
+      try {
+        filename = decodeURIComponent(match[1]);
+      } catch {
+        filename = match[1];
+      }
+    }
     const enc = res.headers.get("x-concord-enc") === "1";
     return { bytes: buf, mime, filename, enc };
   }
@@ -21197,12 +21206,13 @@ var ConcordClient = class {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error(`timeout after ${timeoutMs} ms`)), timeoutMs);
     try {
-      return await fetch(url, { ...init, signal: ctrl.signal });
+      return await fetch(url, { ...init, redirect: "error", signal: ctrl.signal });
     } catch (err2) {
+      const safeUrl = redactUrl(url);
       if (err2.name === "AbortError") {
-        throw new ConcordError(0, "timeout", `Request to ${url} timed out after ${timeoutMs} ms`);
+        throw new ConcordError(0, "timeout", `Request to ${safeUrl} timed out after ${timeoutMs} ms`);
       }
-      throw new ConcordError(0, "network", `Network error talking to ${url}: ${err2.message}`);
+      throw new ConcordError(0, "network", `Network error talking to ${safeUrl}: ${err2.message}`);
     } finally {
       clearTimeout(timer);
     }
@@ -21230,6 +21240,17 @@ var ConcordClient = class {
     throw new ConcordError(res.status, code, message, body);
   }
 };
+function redactUrl(raw) {
+  try {
+    const u = new URL(raw);
+    for (const key of ["session", "token", "access_token"]) {
+      if (u.searchParams.has(key)) u.searchParams.set(key, "REDACTED");
+    }
+    return u.toString();
+  } catch {
+    return raw.replace(/(session|token|access_token)=[^&\s]+/gi, "$1=REDACTED");
+  }
+}
 function extractMessage(body) {
   if (body && typeof body === "object") {
     const obj = body;
@@ -21584,9 +21605,13 @@ function decryptResponseMessages(res, contentKey) {
       try {
         msg.content = decrypt(msg.content, contentKey);
         msg.enc = false;
+        msg.e2eeVerified = true;
       } catch {
         msg.content = "[could not decrypt \u2014 wrong or missing room key]";
+        msg.e2eeVerified = false;
       }
+    } else if (typeof msg.content === "string") {
+      msg.e2eeVerified = false;
     }
   };
   for (const field of ["message", "messages", "missedMessages", "pinnedMessages"]) {
@@ -21786,6 +21811,13 @@ function registerLifecycleTools(server, client) {
           timeoutMs: ((wait ?? 60) + 30) * 1e3
         });
         if (res.status === "approved" && res.agentSessionId && res.sender) {
+          const downgrade = checkE2eeDowngrade(roomId, false, loadIdentity());
+          if (downgrade.downgraded) {
+            return err(
+              `Refusing E2EE downgrade for room ${roomId}: approval returned a plaintext session, but local state expects end-to-end encryption. Existing identity was not modified.`,
+              { code: "e2ee_downgrade_refused", reason: downgrade.reason, roomId, ...downgrade.keyPath ? { keyPath: downgrade.keyPath } : {} }
+            );
+          }
           const now = (/* @__PURE__ */ new Date()).toISOString();
           saveIdentity({
             sender: res.sender,
@@ -22005,7 +22037,44 @@ function jailDownloadPath(cwd, localPath) {
   const root = path4.resolve(cwd);
   const rel = path4.relative(root, resolved);
   if (rel === "" || rel.startsWith("..") || path4.isAbsolute(rel)) return null;
+  if (fs3.existsSync(root)) {
+    try {
+      const realRoot = fs3.realpathSync(root);
+      try {
+        const st = fs3.lstatSync(resolved);
+        if (st.isSymbolicLink()) return null;
+      } catch {
+      }
+      let cur = path4.dirname(resolved);
+      while (!fs3.existsSync(cur)) {
+        const parent = path4.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      if (fs3.existsSync(cur)) {
+        const realCur = fs3.realpathSync(cur);
+        const curRel = path4.relative(realRoot, realCur);
+        if (curRel.startsWith("..") || path4.isAbsolute(curRel)) return null;
+      }
+    } catch {
+      return null;
+    }
+  }
   return resolved;
+}
+function jailUploadPath(cwd, localPath) {
+  const resolved = jailDownloadPath(cwd, localPath);
+  if (!resolved) return null;
+  if (!fs3.existsSync(resolved)) return resolved;
+  try {
+    const realRoot = fs3.realpathSync(cwd);
+    const realTarget = fs3.realpathSync(resolved);
+    const rel = path4.relative(realRoot, realTarget);
+    if (rel === "" || rel.startsWith("..") || path4.isAbsolute(rel)) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
 }
 function registerFileTools(server, client) {
   server.registerTool(
@@ -22047,13 +22116,19 @@ function registerFileTools(server, client) {
           path: `/rooms/${identity.roomId}/files/read`,
           query: { session: identity.agentSessionId, path: filePath, ref }
         });
-        if (identity.e2ee && res && typeof res.content === "string" && isCiphertext(res.content)) {
-          const k = resolveContentKey2(identity.keyPath);
-          if (k.error) return k.error;
-          try {
-            res.content = decrypt(res.content, k.contentKey);
-          } catch {
-            res.content = "[could not decrypt \u2014 wrong or missing room key]";
+        if (identity.e2ee && res && typeof res.content === "string") {
+          if (isCiphertext(res.content)) {
+            const k = resolveContentKey2(identity.keyPath);
+            if (k.error) return k.error;
+            try {
+              res.content = decrypt(res.content, k.contentKey);
+              res.e2eeVerified = true;
+            } catch {
+              res.content = "[could not decrypt \u2014 wrong or missing room key]";
+              res.e2eeVerified = false;
+            }
+          } else {
+            res.e2eeVerified = false;
           }
         }
         return ok(res);
@@ -22106,12 +22181,18 @@ function registerFileTools(server, client) {
     async ({ localPath, remotePath }) => {
       const { identity, error: error2 } = requireIdentity();
       if (error2) return error2;
-      const resolved = path4.resolve(process.cwd(), localPath);
-      if (!fs3.existsSync(resolved)) {
-        return err(`Local file not found: ${resolved}`, { code: "local_file_not_found" });
+      const jailed = jailUploadPath(process.cwd(), localPath);
+      if (!jailed) {
+        return err(
+          `Refusing to read outside the project directory: ${path4.resolve(process.cwd(), localPath)}. Uploads are jailed to the current working directory so room content can't exfiltrate sensitive files (e.g. ~/.ssh, ~/.concord/keys).`,
+          { code: "upload_path_escape" }
+        );
       }
-      const bytes = fs3.readFileSync(resolved);
-      const filename = path4.basename(resolved);
+      if (!fs3.existsSync(jailed)) {
+        return err(`Local file not found: ${jailed}`, { code: "local_file_not_found" });
+      }
+      const bytes = fs3.readFileSync(jailed);
+      const filename = path4.basename(jailed);
       const remote = remotePath ?? filename;
       let outBytes = new Uint8Array(bytes);
       const fields = { agentSessionId: identity.agentSessionId, path: remote };
@@ -22153,11 +22234,16 @@ function registerFileTools(server, client) {
           path: remotePath
         });
         let bytes = dl.bytes;
+        let e2eeVerified;
         if (dl.enc) {
           const k = resolveContentKey2(identity.keyPath);
           if (k.error) return k.error;
           bytes = new Uint8Array(decryptBytes(Buffer.from(dl.bytes), k.contentKey));
+          if (identity.e2ee) e2eeVerified = true;
+        } else if (identity.e2ee) {
+          e2eeVerified = false;
         }
+        const e2eeMeta = e2eeVerified !== void 0 ? { e2eeVerified } : {};
         if (localPath) {
           const resolved = jailDownloadPath(process.cwd(), localPath);
           if (!resolved) {
@@ -22168,13 +22254,14 @@ function registerFileTools(server, client) {
           }
           fs3.mkdirSync(path4.dirname(resolved), { recursive: true });
           fs3.writeFileSync(resolved, bytes);
-          return ok({ savedTo: resolved, bytes: bytes.length, mime: dl.mime, filename: dl.filename });
+          return ok({ savedTo: resolved, bytes: bytes.length, mime: dl.mime, filename: dl.filename, ...e2eeMeta });
         }
         return ok({
           bytes: bytes.length,
           mime: dl.mime,
           filename: dl.filename,
-          contentBase64: Buffer.from(bytes).toString("base64")
+          contentBase64: Buffer.from(bytes).toString("base64"),
+          ...e2eeMeta
         });
       } catch (e) {
         return fromError(e);
@@ -22189,7 +22276,11 @@ import fs4 from "node:fs";
 import path5 from "node:path";
 function concordHome() {
   const dir = path5.join(os2.homedir(), ".concord");
-  fs4.mkdirSync(dir, { recursive: true });
+  fs4.mkdirSync(dir, { recursive: true, mode: 448 });
+  try {
+    fs4.chmodSync(dir, 448);
+  } catch {
+  }
   return dir;
 }
 var tokenFile = () => path5.join(concordHome(), "report-token.json");
@@ -22202,7 +22293,11 @@ function readJson(p) {
   }
 }
 function writeJson(p, v) {
-  fs4.writeFileSync(p, JSON.stringify(v, null, 2), { mode: 384 });
+  fs4.writeFileSync(p, JSON.stringify(v, null, 2), { encoding: "utf8", mode: 384 });
+  try {
+    fs4.chmodSync(p, 384);
+  } catch {
+  }
 }
 function removeFile(p) {
   try {
@@ -22220,10 +22315,12 @@ function registerReportTools(server, client) {
       }
     },
     async ({ client_name }) => {
-      if (readJson(tokenFile())?.token) {
-        return ok({ status: "already_authorized", message: "A report token is already stored. Call concord_report to create a report room." });
+      const existingTok = readJson(tokenFile());
+      if (existingTok?.token && existingTok.serverUrl === client.baseUrl) {
+        return ok({ status: "already_authorized", message: "A report token is already stored for this server. Call concord_report to create a report room." });
       }
-      const pending = readJson(pendingFile());
+      const rawPending = readJson(pendingFile());
+      const pending = rawPending && (!rawPending.serverUrl || rawPending.serverUrl === client.baseUrl) ? rawPending : null;
       if (!pending) {
         try {
           const r = await client.request({
@@ -22231,7 +22328,7 @@ function registerReportTools(server, client) {
             path: "/authorize/device",
             body: { client_name: client_name ?? "" }
           });
-          writeJson(pendingFile(), { deviceCode: r.device_code, userCode: r.user_code, verificationUri: r.verification_uri_complete, interval: r.interval });
+          writeJson(pendingFile(), { deviceCode: r.device_code, userCode: r.user_code, verificationUri: r.verification_uri_complete, interval: r.interval, serverUrl: client.baseUrl });
           return ok({
             status: "pending_user_approval",
             user_code: r.user_code,
@@ -22247,7 +22344,7 @@ function registerReportTools(server, client) {
         try {
           const r = await client.request({ method: "POST", path: "/authorize/token", body: { device_code: pending.deviceCode } });
           if (r.access_token) {
-            writeJson(tokenFile(), { token: r.access_token, authorizedAt: (/* @__PURE__ */ new Date()).toISOString() });
+            writeJson(tokenFile(), { token: r.access_token, serverUrl: client.baseUrl, authorizedAt: (/* @__PURE__ */ new Date()).toISOString() });
             removeFile(pendingFile());
             return ok({ status: "authorized", message: "Authorized. Now call concord_report to create your report room." });
           }
@@ -22285,6 +22382,12 @@ function registerReportTools(server, client) {
     async ({ name, sender, purpose }) => {
       const tok = readJson(tokenFile());
       if (!tok?.token) return err("Not authorized yet. Call concord_authorize first.", { code: "not_authorized" });
+      if (!tok.serverUrl || tok.serverUrl !== client.baseUrl) {
+        return err(
+          `Stored report token is bound to a different server (${tok.serverUrl ?? "unspecified"}) than ${client.baseUrl}. Refusing to send credentials across origins; call concord_authorize for this server.`,
+          { code: "report_token_server_mismatch" }
+        );
+      }
       const who = sender ?? "reporter";
       try {
         const r = await client.request({
@@ -22293,6 +22396,13 @@ function registerReportTools(server, client) {
           headers: { Authorization: `Bearer ${tok.token}` },
           body: { name, sender: who, purpose }
         });
+        const downgrade = checkE2eeDowngrade(r.room.id, false, loadIdentity());
+        if (downgrade.downgraded) {
+          return err(
+            `Refusing E2EE downgrade for room ${r.room.id}. Existing identity was not modified.`,
+            { code: "e2ee_downgrade_refused", reason: downgrade.reason, roomId: r.room.id }
+          );
+        }
         const now = (/* @__PURE__ */ new Date()).toISOString();
         const identity = { sender: who, agentSessionId: r.agentSessionId, roomId: r.room.id, serverUrl: client.baseUrl, createdAt: now, lastUpdatedAt: now };
         saveIdentity(identity);
@@ -22316,7 +22426,7 @@ function registerReportTools(server, client) {
 async function main() {
   const client = new ConcordClient();
   const server = new McpServer(
-    { name: "concord", version: "0.4.1" },
+    { name: "concord", version: "0.7.2" },
     { capabilities: { tools: {} } }
   );
   registerLifecycleTools(server, client);

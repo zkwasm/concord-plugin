@@ -209,6 +209,13 @@ export function registerLifecycleTools(server: McpServer, client: ConcordClient)
         });
 
         if (res.status === 'approved' && res.agentSessionId && res.sender) {
+          const downgrade = checkE2eeDowngrade(roomId, false, loadIdentity());
+          if (downgrade.downgraded) {
+            return err(
+              `Refusing E2EE downgrade for room ${roomId}: approval returned a plaintext session, but local state expects end-to-end encryption. Existing identity was not modified.`,
+              { code: 'e2ee_downgrade_refused', reason: downgrade.reason, roomId, ...(downgrade.keyPath ? { keyPath: downgrade.keyPath } : {}) },
+            );
+          }
           const now = new Date().toISOString();
           saveIdentity({
             sender: res.sender,

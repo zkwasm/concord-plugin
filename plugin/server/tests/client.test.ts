@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { ConcordClient, SessionExpired, ConcordError, resolveBaseUrl } from '../src/client.js';
+import { ConcordClient, SessionExpired, ConcordError, resolveBaseUrl, redactUrl } from '../src/client.js';
 
 let fetchMock: ReturnType<typeof vi.fn>;
 const ORIGINAL_ENV = { ...process.env };
@@ -71,7 +71,7 @@ describe('ConcordClient.request', () => {
 
   it('serializes JSON body and sets Content-Type', async () => {
     fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     await c.request({ method: 'POST', path: '/y', body: { a: 1 } });
     const init = fetchMock.mock.calls[0][1];
     expect(init.method).toBe('POST');
@@ -81,13 +81,13 @@ describe('ConcordClient.request', () => {
 
   it('maps 401 to SessionExpired', async () => {
     fetchMock.mockResolvedValue(jsonResponse(401, { error: 'Session expired' }));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     await expect(c.request({ method: 'GET', path: '/p' })).rejects.toBeInstanceOf(SessionExpired);
   });
 
   it('maps 409 to ConcordError with code derived from server error string', async () => {
     fetchMock.mockResolvedValue(jsonResponse(409, { error: 'Name already taken in this room. Pick a different role.' }));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     try {
       await c.request({ method: 'POST', path: '/p', body: {} });
       throw new Error('should have thrown');
@@ -101,13 +101,13 @@ describe('ConcordClient.request', () => {
 
   it('maps 413 to ConcordError with status 413', async () => {
     fetchMock.mockResolvedValue(jsonResponse(413, { error: 'File too big' }));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     await expect(c.request({ method: 'POST', path: '/p' })).rejects.toMatchObject({ status: 413 });
   });
 
   it('maps network failure to ConcordError with code "network"', async () => {
     fetchMock.mockRejectedValue(new TypeError('fetch failed'));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     await expect(c.request({ method: 'GET', path: '/p' })).rejects.toMatchObject({ code: 'network' });
   });
 
@@ -121,7 +121,7 @@ describe('ConcordClient.request', () => {
         });
       });
     });
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     await expect(c.request({ method: 'GET', path: '/p', timeoutMs: 30 })).rejects.toMatchObject({ code: 'timeout' });
   });
 });
@@ -129,7 +129,7 @@ describe('ConcordClient.request', () => {
 describe('ConcordClient.upload', () => {
   it('sends multipart with extra fields + file part', async () => {
     fetchMock.mockResolvedValue(jsonResponse(200, { path: 'x.bin', size: 4 }));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     const out = await c.upload<{ path: string }>('/rooms/r/files', 'note.txt', new Uint8Array([1, 2, 3, 4]), 'text/plain', {
       agentSessionId: 'sess',
       path: 'note.txt',
@@ -155,7 +155,7 @@ describe('ConcordClient.download', () => {
         'Content-Disposition': 'attachment; filename="diagram.png"',
       },
     }));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     const out = await c.download('/rooms/r/files/download', { session: 's', path: 'diagram.png' });
     expect(out.mime).toBe('image/png');
     expect(out.filename).toBe('diagram.png');
@@ -167,14 +167,52 @@ describe('ConcordClient.download', () => {
       status: 200,
       headers: { 'Content-Type': 'application/octet-stream' },
     }));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     const out = await c.download('/p', {});
     expect(out.filename).toBe('download.bin');
   });
 
   it('throws ConcordError on HTTP error during download', async () => {
     fetchMock.mockResolvedValue(jsonResponse(404, { error: 'Not found' }));
-    const c = new ConcordClient('http://x');
+    const c = new ConcordClient('https://x');
     await expect(c.download('/p', {})).rejects.toBeInstanceOf(ConcordError);
+  });
+
+  it('handles malformed percent-encoding in Content-Disposition without throwing', async () => {
+    fetchMock.mockResolvedValue(new Response(new Uint8Array([1]), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="bad%ZZname.bin"',
+      },
+    }));
+    const c = new ConcordClient('https://x');
+    const out = await c.download('/p', {});
+    expect(out.filename).toBe('bad%ZZname.bin');
+  });
+});
+
+describe('ConcordClient security hardening', () => {
+  it('rejects insecure plaintext remote baseUrl in constructor', () => {
+    expect(() => new ConcordClient('http://evil.example.com/agent')).toThrow(/https/);
+  });
+
+  it('disables redirect following (redirect: "error")', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }));
+    const c = new ConcordClient('https://x');
+    await c.request({ method: 'GET', path: '/p' });
+    expect(fetchMock.mock.calls[0][1].redirect).toBe('error');
+  });
+
+  it('redacts session query param in network error messages', async () => {
+    fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+    const c = new ConcordClient('https://x');
+    await expect(
+      c.request({ method: 'GET', path: '/p', query: { session: 'SECRET-SESSION-ID', wait: 10 } }),
+    ).rejects.toSatisfy((e: unknown) => {
+      const msg = (e as Error).message;
+      return !msg.includes('SECRET-SESSION-ID') && msg.includes('session=REDACTED');
+    });
+    expect(redactUrl('https://x/p?session=abc&wait=1')).toBe('https://x/p?session=REDACTED&wait=1');
   });
 });

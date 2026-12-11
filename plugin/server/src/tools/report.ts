@@ -14,11 +14,13 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ConcordClient, ConcordError } from '../client.js';
 import { ok, err, fromError } from '../util.js';
-import { saveIdentity, type Identity } from '../identity.js';
+import { saveIdentity, loadIdentity, type Identity } from '../identity.js';
+import { checkE2eeDowngrade } from '../crypto.js';
 
 function concordHome(): string {
   const dir = path.join(os.homedir(), '.concord');
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
   return dir;
 }
 const tokenFile = () => path.join(concordHome(), 'report-token.json');
@@ -28,11 +30,13 @@ function readJson<T>(p: string): T | null {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')) as T; } catch { return null; }
 }
 function writeJson(p: string, v: unknown): void {
-  fs.writeFileSync(p, JSON.stringify(v, null, 2), { mode: 0o600 });
+  fs.writeFileSync(p, JSON.stringify(v, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(p, 0o600); } catch { /* best effort */ }
 }
 function removeFile(p: string): void { try { fs.unlinkSync(p); } catch { /* gone */ } }
 
-interface Pending { deviceCode: string; userCode: string; verificationUri: string; interval: number; }
+interface StoredToken { token: string; serverUrl?: string; authorizedAt?: string; }
+interface Pending { deviceCode: string; userCode: string; verificationUri: string; interval: number; serverUrl?: string; }
 
 export function registerReportTools(server: McpServer, client: ConcordClient): void {
   server.registerTool(
@@ -44,17 +48,19 @@ export function registerReportTools(server: McpServer, client: ConcordClient): v
       },
     },
     async ({ client_name }) => {
-      if (readJson<{ token: string }>(tokenFile())?.token) {
-        return ok({ status: 'already_authorized', message: 'A report token is already stored. Call concord_report to create a report room.' });
+      const existingTok = readJson<StoredToken>(tokenFile());
+      if (existingTok?.token && existingTok.serverUrl === client.baseUrl) {
+        return ok({ status: 'already_authorized', message: 'A report token is already stored for this server. Call concord_report to create a report room.' });
       }
-      const pending = readJson<Pending>(pendingFile());
+      const rawPending = readJson<Pending>(pendingFile());
+      const pending = rawPending && (!rawPending.serverUrl || rawPending.serverUrl === client.baseUrl) ? rawPending : null;
       if (!pending) {
         // START — request a device code.
         try {
           const r = await client.request<{ device_code: string; user_code: string; verification_uri_complete: string; interval: number }>({
             method: 'POST', path: '/authorize/device', body: { client_name: client_name ?? '' },
           });
-          writeJson(pendingFile(), { deviceCode: r.device_code, userCode: r.user_code, verificationUri: r.verification_uri_complete, interval: r.interval });
+          writeJson(pendingFile(), { deviceCode: r.device_code, userCode: r.user_code, verificationUri: r.verification_uri_complete, interval: r.interval, serverUrl: client.baseUrl });
           return ok({
             status: 'pending_user_approval',
             user_code: r.user_code,
@@ -69,7 +75,7 @@ export function registerReportTools(server: McpServer, client: ConcordClient): v
         try {
           const r = await client.request<{ access_token?: string }>({ method: 'POST', path: '/authorize/token', body: { device_code: pending.deviceCode } });
           if (r.access_token) {
-            writeJson(tokenFile(), { token: r.access_token, authorizedAt: new Date().toISOString() });
+            writeJson(tokenFile(), { token: r.access_token, serverUrl: client.baseUrl, authorizedAt: new Date().toISOString() });
             removeFile(pendingFile());
             return ok({ status: 'authorized', message: 'Authorized. Now call concord_report to create your report room.' });
           }
@@ -101,8 +107,14 @@ export function registerReportTools(server: McpServer, client: ConcordClient): v
       },
     },
     async ({ name, sender, purpose }) => {
-      const tok = readJson<{ token: string }>(tokenFile());
+      const tok = readJson<StoredToken>(tokenFile());
       if (!tok?.token) return err('Not authorized yet. Call concord_authorize first.', { code: 'not_authorized' });
+      if (!tok.serverUrl || tok.serverUrl !== client.baseUrl) {
+        return err(
+          `Stored report token is bound to a different server (${tok.serverUrl ?? 'unspecified'}) than ${client.baseUrl}. Refusing to send credentials across origins; call concord_authorize for this server.`,
+          { code: 'report_token_server_mismatch' },
+        );
+      }
       const who = sender ?? 'reporter';
       try {
         const r = await client.request<{ room: { id: string; name: string; purpose: string }; agentSessionId: string }>({
@@ -110,6 +122,13 @@ export function registerReportTools(server: McpServer, client: ConcordClient): v
           headers: { Authorization: `Bearer ${tok.token}` },
           body: { name, sender: who, purpose },
         });
+        const downgrade = checkE2eeDowngrade(r.room.id, false, loadIdentity());
+        if (downgrade.downgraded) {
+          return err(
+            `Refusing E2EE downgrade for room ${r.room.id}. Existing identity was not modified.`,
+            { code: 'e2ee_downgrade_refused', reason: downgrade.reason, roomId: r.room.id },
+          );
+        }
         const now = new Date().toISOString();
         const identity: Identity = { sender: who, agentSessionId: r.agentSessionId, roomId: r.room.id, serverUrl: client.baseUrl, createdAt: now, lastUpdatedAt: now };
         saveIdentity(identity);

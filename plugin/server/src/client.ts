@@ -79,7 +79,12 @@ interface RequestOptions {
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 export class ConcordClient {
-  constructor(public readonly baseUrl: string = resolveBaseUrl()) {}
+  public readonly baseUrl: string;
+  constructor(baseUrl: string = resolveBaseUrl()) {
+    const clean = baseUrl.trim().replace(/\/+$/, '');
+    assertSafeServerUrl(clean);
+    this.baseUrl = clean;
+  }
 
   /** JSON request → parsed JSON response. Throws SessionExpired / ConcordError. */
   async request<T = unknown>(opts: RequestOptions): Promise<T> {
@@ -121,7 +126,10 @@ export class ConcordClient {
     const mime = res.headers.get('content-type') ?? 'application/octet-stream';
     const cd = res.headers.get('content-disposition') ?? '';
     const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-    const filename = match ? decodeURIComponent(match[1]) : 'download.bin';
+    let filename = 'download.bin';
+    if (match) {
+      try { filename = decodeURIComponent(match[1]); } catch { filename = match[1]; }
+    }
     // Server marks E2EE-room files so the caller knows to decrypt the bytes.
     const enc = res.headers.get('x-concord-enc') === '1';
     return { bytes: buf, mime, filename, enc };
@@ -146,12 +154,13 @@ export class ConcordClient {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error(`timeout after ${timeoutMs} ms`)), timeoutMs);
     try {
-      return await fetch(url, { ...init, signal: ctrl.signal });
+      return await fetch(url, { ...init, redirect: 'error', signal: ctrl.signal });
     } catch (err) {
+      const safeUrl = redactUrl(url);
       if ((err as Error).name === 'AbortError') {
-        throw new ConcordError(0, 'timeout', `Request to ${url} timed out after ${timeoutMs} ms`);
+        throw new ConcordError(0, 'timeout', `Request to ${safeUrl} timed out after ${timeoutMs} ms`);
       }
-      throw new ConcordError(0, 'network', `Network error talking to ${url}: ${(err as Error).message}`);
+      throw new ConcordError(0, 'network', `Network error talking to ${safeUrl}: ${(err as Error).message}`);
     } finally {
       clearTimeout(timer);
     }
@@ -179,6 +188,19 @@ export class ConcordClient {
     const code = extractCode(body) ?? `http_${res.status}`;
     const message = extractMessage(body) ?? `Concord returned ${res.status}`;
     throw new ConcordError(res.status, code, message, body);
+  }
+}
+
+/** Strip bearer-style query secrets (e.g. `session`) before surfacing a URL in error messages. */
+export function redactUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    for (const key of ['session', 'token', 'access_token']) {
+      if (u.searchParams.has(key)) u.searchParams.set(key, 'REDACTED');
+    }
+    return u.toString();
+  } catch {
+    return raw.replace(/(session|token|access_token)=[^&\s]+/gi, '$1=REDACTED');
   }
 }
 

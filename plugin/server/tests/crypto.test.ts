@@ -118,8 +118,11 @@ describe('plugin crypto', () => {
     decryptResponseMessages(res, key);
     expect(res.messages[0].content).toBe('encrypted hello');
     expect(res.messages[0].enc).toBe(false);
+    expect((res.messages[0] as Record<string, unknown>).e2eeVerified).toBe(true);
     expect(res.messages[1].content).toBe('plaintext chime-in');
+    expect((res.messages[1] as Record<string, unknown>).e2eeVerified).toBe(false);
     expect(res.messages[2].content).toContain('could not decrypt');
+    expect((res.messages[2] as Record<string, unknown>).e2eeVerified).toBe(false);
   });
 
   it('checkE2eeDowngrade refuses downgrade when stored identity for the room has e2ee=true', () => {

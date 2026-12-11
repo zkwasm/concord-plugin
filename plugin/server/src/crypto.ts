@@ -208,9 +208,15 @@ export function decryptResponseMessages(res: unknown, contentKey: Buffer): void 
       try {
         msg.content = decrypt(msg.content, contentKey);
         msg.enc = false; // now plaintext for the reader
+        msg.e2eeVerified = true;
       } catch {
         msg.content = '[could not decrypt — wrong or missing room key]';
+        msg.e2eeVerified = false;
       }
+    } else if (typeof msg.content === 'string') {
+      // Unencrypted message inside an E2EE room (human/system or server-injected):
+      // surface e2eeVerified=false so callers can distinguish authenticated ciphertext.
+      msg.e2eeVerified = false;
     }
   };
   for (const field of ['message', 'messages', 'missedMessages', 'pinnedMessages']) {

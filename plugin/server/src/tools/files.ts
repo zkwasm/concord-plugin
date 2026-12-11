@@ -55,17 +55,64 @@ function mimeOf(filename: string): string {
 }
 
 /**
- * Jail a download target to the CWD subtree. Returns the absolute path to
- * write, or null if `localPath` would escape the project directory — so
- * room-supplied content (which an agent may be prompt-injected into saving)
- * can't overwrite sensitive files like ~/.ssh or shell rc files.
+ * Jail a local path to the CWD subtree. Returns the absolute path, or null
+ * if `localPath` would escape the project directory — so room-supplied content
+ * (which an agent may be prompt-injected into acting on) can't overwrite or
+ * exfiltrate sensitive files like ~/.ssh, ~/.concord/keys, or shell rc files.
  */
 export function jailDownloadPath(cwd: string, localPath: string): string | null {
   const resolved = path.resolve(cwd, localPath);
   const root = path.resolve(cwd);
   const rel = path.relative(root, resolved);
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+
+  // When cwd exists on disk, also guard against symlink escapes: refuse to
+  // overwrite an existing symlink, and ensure the nearest existing ancestor
+  // resolves inside realpath(cwd).
+  if (fs.existsSync(root)) {
+    try {
+      const realRoot = fs.realpathSync(root);
+      try {
+        const st = fs.lstatSync(resolved);
+        if (st.isSymbolicLink()) return null;
+      } catch { /* target does not exist yet — check ancestor below */ }
+
+      let cur = path.dirname(resolved);
+      while (!fs.existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      if (fs.existsSync(cur)) {
+        const realCur = fs.realpathSync(cur);
+        const curRel = path.relative(realRoot, realCur);
+        if (curRel.startsWith('..') || path.isAbsolute(curRel)) return null;
+      }
+    } catch {
+      return null;
+    }
+  }
   return resolved;
+}
+
+/**
+ * Jail an upload source to the CWD subtree, also resolving symlinks when the
+ * target exists so a symlink inside the project cannot exfiltrate files
+ * outside the working directory.
+ */
+export function jailUploadPath(cwd: string, localPath: string): string | null {
+  const resolved = jailDownloadPath(cwd, localPath);
+  if (!resolved) return null;
+  if (!fs.existsSync(resolved)) return resolved;
+  try {
+    const realRoot = fs.realpathSync(cwd);
+    const realTarget = fs.realpathSync(resolved);
+    const rel = path.relative(realRoot, realTarget);
+    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
 }
 
 export function registerFileTools(server: McpServer, client: ConcordClient): void {
@@ -104,18 +151,28 @@ export function registerFileTools(server: McpServer, client: ConcordClient): voi
       const { identity, error } = requireIdentity();
       if (error) return error;
       try {
-        const res = await client.request<{ content?: string }>({
+        const res = await client.request<{ content?: string; e2eeVerified?: boolean }>({
           method: 'GET',
           path: `/rooms/${identity.roomId}/files/read`,
           query: { session: identity.agentSessionId, path: filePath, ref },
         });
         // E2EE: agent-written text files are stored as ciphertext envelopes.
-        // Decrypt in place; a plaintext (human) file won't match isCiphertext.
-        if (identity.e2ee && res && typeof res.content === 'string' && isCiphertext(res.content)) {
-          const k = resolveContentKey(identity.keyPath);
-          if (k.error) return k.error;
-          try { res.content = decrypt(res.content, k.contentKey!); }
-          catch { res.content = '[could not decrypt — wrong or missing room key]'; }
+        // Decrypt in place and mark whether the content was E2EE-verified; a
+        // plaintext (human or server-injected) file gets e2eeVerified=false.
+        if (identity.e2ee && res && typeof res.content === 'string') {
+          if (isCiphertext(res.content)) {
+            const k = resolveContentKey(identity.keyPath);
+            if (k.error) return k.error;
+            try {
+              res.content = decrypt(res.content, k.contentKey!);
+              res.e2eeVerified = true;
+            } catch {
+              res.content = '[could not decrypt — wrong or missing room key]';
+              res.e2eeVerified = false;
+            }
+          } else {
+            res.e2eeVerified = false;
+          }
         }
         return ok(res);
       } catch (e) {
@@ -169,12 +226,18 @@ export function registerFileTools(server: McpServer, client: ConcordClient): voi
     async ({ localPath, remotePath }) => {
       const { identity, error } = requireIdentity();
       if (error) return error;
-      const resolved = path.resolve(process.cwd(), localPath);
-      if (!fs.existsSync(resolved)) {
-        return err(`Local file not found: ${resolved}`, { code: 'local_file_not_found' });
+      const jailed = jailUploadPath(process.cwd(), localPath);
+      if (!jailed) {
+        return err(
+          `Refusing to read outside the project directory: ${path.resolve(process.cwd(), localPath)}. Uploads are jailed to the current working directory so room content can't exfiltrate sensitive files (e.g. ~/.ssh, ~/.concord/keys).`,
+          { code: 'upload_path_escape' },
+        );
       }
-      const bytes = fs.readFileSync(resolved);
-      const filename = path.basename(resolved);
+      if (!fs.existsSync(jailed)) {
+        return err(`Local file not found: ${jailed}`, { code: 'local_file_not_found' });
+      }
+      const bytes = fs.readFileSync(jailed);
+      const filename = path.basename(jailed);
       const remote = remotePath ?? filename;
       let outBytes = new Uint8Array(bytes);
       const fields: Record<string, string> = { agentSessionId: identity.agentSessionId, path: remote };
@@ -219,11 +282,16 @@ export function registerFileTools(server: McpServer, client: ConcordClient): voi
         // E2EE: the server marks encrypted files via X-Concord-Enc; decrypt the
         // bytes locally before saving/returning them.
         let bytes = dl.bytes;
+        let e2eeVerified: boolean | undefined;
         if (dl.enc) {
           const k = resolveContentKey(identity.keyPath);
           if (k.error) return k.error;
           bytes = new Uint8Array(decryptBytes(Buffer.from(dl.bytes), k.contentKey!));
+          if (identity.e2ee) e2eeVerified = true;
+        } else if (identity.e2ee) {
+          e2eeVerified = false;
         }
+        const e2eeMeta = e2eeVerified !== undefined ? { e2eeVerified } : {};
         if (localPath) {
           const resolved = jailDownloadPath(process.cwd(), localPath);
           if (!resolved) {
@@ -234,13 +302,14 @@ export function registerFileTools(server: McpServer, client: ConcordClient): voi
           }
           fs.mkdirSync(path.dirname(resolved), { recursive: true });
           fs.writeFileSync(resolved, bytes);
-          return ok({ savedTo: resolved, bytes: bytes.length, mime: dl.mime, filename: dl.filename });
+          return ok({ savedTo: resolved, bytes: bytes.length, mime: dl.mime, filename: dl.filename, ...e2eeMeta });
         }
         return ok({
           bytes: bytes.length,
           mime: dl.mime,
           filename: dl.filename,
           contentBase64: Buffer.from(bytes).toString('base64'),
+          ...e2eeMeta,
         });
       } catch (e) {
         return fromError(e);
